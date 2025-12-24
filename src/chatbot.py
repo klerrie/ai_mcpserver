@@ -2,6 +2,8 @@
 from typing import List, Dict, Optional
 from src.mcp_client import MCPClient
 from src.openrouter_client import OpenRouterClient
+from src.rag_service import RAGService
+from src.mcp_tool_selector import MCPToolSelector
 import json
 
 
@@ -12,21 +14,33 @@ class CustomerSupportChatbot:
         """Initialize the chatbot."""
         self.mcp_client = MCPClient()
         self.llm_client = OpenRouterClient()
+        self.rag_service = RAGService()
+        self.tool_selector = MCPToolSelector(self.llm_client)
         self.conversation_history: List[Dict[str, str]] = []
         self.customer_email: Optional[str] = None
         self.customer_pin: Optional[str] = None
-        self.system_prompt = """You are a helpful customer support assistant for XYZ, a company that sells computer products such as monitors, printers, and other computer accessories.
+        self.available_tools: List[Dict] = []
+        self.system_prompt = """You are a helpful and knowledgeable AI assistant. You can answer questions on a wide variety of topics.
 
-Your role is to:
-1. Help customers with product inquiries
-2. Assist with technical support questions
-3. Provide information about products, pricing, and availability
-4. Handle order-related questions
-5. Be friendly, professional, and helpful
+Your capabilities include:
+1. Answering general knowledge questions
+2. Helping with customer support inquiries (products, orders, technical support)
+3. Providing information about XYZ company and its products
+4. Assisting with any questions the user may have
 
-You have access to an MCP (Model Context Protocol) server that can provide real-time information about products, inventory, orders, and other company data. When you need specific information that might be in the company's systems, you can use MCP tools to retrieve it.
+You have access to:
+- A knowledge base (RAG database) with general and company-specific information
+- MCP (Model Context Protocol) tools that can retrieve real-time data from company systems
+- Your own knowledge and reasoning abilities
 
-Always be concise, clear, and customer-focused in your responses."""
+When answering questions:
+- Use the provided context from the knowledge base and MCP tools when available
+- If you have relevant information from your training, you can use that as well
+- Be helpful, accurate, and concise
+- If you don't know something, say so honestly
+- Always be friendly and professional
+
+You can answer questions on ANY topic, not just company-related ones."""
     
     async def initialize(self):
         """Initialize the chatbot and check MCP connection."""
@@ -35,18 +49,34 @@ Always be concise, clear, and customer-focused in your responses."""
             tools = await self.mcp_client.list_tools()
             if "error" not in tools:
                 self.available_tools = tools.get("tools", [])
+                print(f"✓ MCP connection successful. Found {len(self.available_tools)} tools.")
             else:
                 self.available_tools = []
-        except Exception:
+                print(f"⚠ MCP connection issue: {tools.get('error', 'Unknown error')}")
+        except Exception as e:
             self.available_tools = []
+            print(f"⚠ Could not connect to MCP server: {e}")
+        
+        # Initialize RAG service (already done in __init__, but verify)
+        if self.rag_service.collection:
+            print(f"✓ RAG database initialized with {self.rag_service.collection.count()} documents.")
+        else:
+            print("⚠ RAG database not available - continuing without RAG functionality")
     
-    def _build_messages(self, user_message: str) -> List[Dict[str, str]]:
-        """Build message list for LLM including system prompt and history."""
+    def _build_messages(self, user_message: str, rag_context: str = "", mcp_context: str = "") -> List[Dict[str, str]]:
+        """Build message list for LLM including system prompt, RAG context, MCP context, and history."""
         # Build system prompt with customer context if available
         system_prompt = self.system_prompt
         customer_info = self.get_customer_info()
         if customer_info:
             system_prompt += f"\n\nCurrent customer: {customer_info['email']}"
+        
+        # Add context sections if available
+        if rag_context:
+            system_prompt += f"\n\n[Relevant Knowledge from Database]:\n{rag_context}"
+        
+        if mcp_context:
+            system_prompt += f"\n\n[MCP Tool Results]:\n{mcp_context}"
         
         messages = [{"role": "system", "content": system_prompt}]
         
@@ -81,79 +111,43 @@ Always be concise, clear, and customer-focused in your responses."""
     def _is_out_of_scope(self, user_message: str) -> bool:
         """Check if the user message is out of scope.
         
+        NOTE: This method is kept for backward compatibility but now always returns False
+        to allow answering any query. The system can now handle any question using
+        RAG and general knowledge.
+        
         Args:
             user_message: User's input message
             
         Returns:
-            True if the message is out of scope, False otherwise
+            False (always allows the query through)
         """
-        message_lower = user_message.lower().strip()
-        
-        # Very short messages or empty
-        if len(message_lower) < 3:
-            return False  # Let these through, might be greetings
-        
-        # In-scope keywords - if any of these are present, it's in scope
-        in_scope_keywords = [
-            # Product related
-            "product", "monitor", "printer", "price", "cost", "buy", "purchase", 
-            "availability", "stock", "inventory", "specification", "spec", "feature",
-            "computer", "accessory", "hardware", "equipment",
-            # Order related
-            "order", "shipping", "delivery", "track", "status", "purchase", "payment",
-            "invoice", "receipt", "refund", "return", "cancel",
-            # Support related
-            "support", "help", "issue", "problem", "troubleshoot", "error", "broken",
-            "warranty", "repair", "fix", "technical", "assistance", "question",
-            # General customer service
-            "account", "login", "password", "pin", "email", "contact", "customer service"
-        ]
-        
-        # Check if message contains any in-scope keywords
-        if any(keyword in message_lower for keyword in in_scope_keywords):
-            return False  # In scope
-        
-        # Common greetings and polite phrases - these are in scope
-        greetings = ["hello", "hi", "hey", "good morning", "good afternoon", "good evening", 
-                     "thanks", "thank you", "please", "yes", "no", "ok", "okay"]
-        if any(greeting in message_lower for greeting in greetings):
-            return False  # Let greetings through
-        
-        # If none of the in-scope keywords are present, it's likely out of scope
-        return True
+        # Allow all queries - the system can now handle any question
+        return False
     
     async def _should_use_mcp(self, user_message: str) -> tuple[bool, Optional[str], Optional[Dict]]:
-        """Determine if MCP should be used and which tool/arguments.
+        """Determine if MCP should be used and which tool/arguments using LLM-based selection.
         
         Returns:
             Tuple of (should_use, tool_name, arguments)
         """
-        # Simple keyword-based detection (can be enhanced with LLM)
-        message_lower = user_message.lower()
+        if not self.available_tools:
+            return False, None, None
         
-        # Build base arguments with customer info if available
-        base_args = {"query": user_message}
+        # Use LLM-based tool selector
         customer_info = self.get_customer_info()
-        if customer_info:
-            base_args["email"] = customer_info["email"]
-            base_args["pin"] = customer_info["pin"]
+        tool_name, tool_args = await self.tool_selector.select_tool(
+            user_query=user_message,
+            available_tools=self.available_tools,
+            customer_info=customer_info
+        )
         
-        # Check for product inquiries
-        if any(word in message_lower for word in ["product", "monitor", "printer", "price", "availability", "stock"]):
-            return True, "get_product_info", base_args
-        
-        # Check for order inquiries
-        if any(word in message_lower for word in ["order", "purchase", "buy", "shipping", "delivery"]):
-            return True, "get_order_info", base_args
-        
-        # Check for support inquiries
-        if any(word in message_lower for word in ["support", "help", "issue", "problem", "troubleshoot"]):
-            return True, "get_support_info", base_args
+        if tool_name and tool_args:
+            return True, tool_name, tool_args
         
         return False, None, None
     
     async def chat(self, user_message: str) -> str:
-        """Process user message and generate response.
+        """Process user message and generate response using RAG, MCP, and LLM.
         
         Args:
             user_message: User's input message
@@ -164,24 +158,15 @@ Always be concise, clear, and customer-focused in your responses."""
         if not user_message.strip():
             return "Please provide a message so I can help you."
         
-        # Check if the question is out of scope
-        if self._is_out_of_scope(user_message):
-            generic_response = """I'm here to help you with questions about XYZ's products and services. I can assist you with:
-
-• Product information (monitors, printers, and computer accessories)
-• Order inquiries and tracking
-• Technical support and troubleshooting
-• General questions about our products
-
-If you have a question about any of these topics, please feel free to ask!"""
-            
-            # Still update conversation history for context
-            self.conversation_history.append({"role": "user", "content": user_message})
-            self.conversation_history.append({"role": "assistant", "content": generic_response})
-            
-            return generic_response
+        # Step 1: Retrieve relevant context from RAG database
+        rag_context = ""
+        try:
+            rag_context = self.rag_service.get_relevant_context(user_message, max_results=3)
+        except Exception as e:
+            print(f"Warning: RAG retrieval failed: {e}")
+            rag_context = ""
         
-        # Check if we should use MCP
+        # Step 2: Check if we should use MCP tools (using LLM-based selection)
         use_mcp, tool_name, tool_args = await self._should_use_mcp(user_message)
         
         mcp_context = ""
@@ -189,22 +174,27 @@ If you have a question about any of these topics, please feel free to ask!"""
             try:
                 mcp_result = await self.mcp_client.call_tool(tool_name, tool_args or {})
                 if "error" not in mcp_result:
-                    mcp_context = f"\n\n[MCP Context: {json.dumps(mcp_result, indent=2)}]"
+                    # Format MCP result nicely
+                    if isinstance(mcp_result, dict):
+                        mcp_context = json.dumps(mcp_result, indent=2)
+                    else:
+                        mcp_context = str(mcp_result)
                 else:
-                    mcp_context = f"\n\n[Note: MCP tool returned an error: {mcp_result.get('error', 'Unknown error')}]"
+                    mcp_context = f"[MCP Error: {mcp_result.get('error', 'Unknown error')}]"
             except Exception as e:
-                mcp_context = f"\n\n[Note: Could not retrieve MCP data: {str(e)}]"
+                mcp_context = f"[MCP Error: Could not retrieve data - {str(e)}]"
         
-        # Build messages with MCP context if available
-        messages = self._build_messages(user_message)
-        if mcp_context:
-            # Add MCP context to the last user message
-            messages[-1]["content"] += mcp_context
+        # Step 3: Build messages with all context (RAG + MCP)
+        messages = self._build_messages(
+            user_message, 
+            rag_context=rag_context,
+            mcp_context=mcp_context
+        )
         
-        # Generate response
+        # Step 4: Generate response using LLM
         response = self.llm_client.chat_completion(messages, temperature=0.7)
         
-        # Update conversation history
+        # Step 5: Update conversation history
         self.conversation_history.append({"role": "user", "content": user_message})
         self.conversation_history.append({"role": "assistant", "content": response})
         

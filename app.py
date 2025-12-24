@@ -93,13 +93,18 @@ def create_ui():
     with gr.Blocks(title="XYZ Customer Support Chatbot") as demo:
         gr.Markdown(
             """
-            # 🛒 XYZ Customer Support Chatbot
+            # 🤖 AI Assistant Chatbot
             
-            Welcome! I'm here to help you with:
+            Welcome! I'm an AI assistant that can help you with:
+            - **Any questions** - I can answer questions on a wide variety of topics
             - Product inquiries (monitors, printers, etc.)
             - Technical support
             - Order information
-            - General questions about our products
+            - General knowledge questions
+            - And much more!
+            
+            I use advanced AI with RAG (Retrieval Augmented Generation) and MCP (Model Context Protocol) 
+            integration to provide accurate and helpful responses.
             """
         )
         
@@ -132,12 +137,13 @@ def create_ui():
         gr.Markdown("---")
         
         # Chat Interface - Initially disabled
+        # Gradio 6.x uses messages format with dicts containing 'role' and 'content'
         chatbot_ui = gr.Chatbot(
             label="Conversation",
             height=500,
             show_label=True,
             container=True,
-            value=[]  # Initialize with empty list
+            value=[]  # Initialize with empty list - will use messages format
         )
         
         with gr.Row():
@@ -204,28 +210,49 @@ def create_ui():
                 gr.update(visible=False),
                 "",  # Clear email
                 "",  # Clear PIN
-                []   # Clear conversation history
+                []   # Clear conversation history (empty list for messages format)
             )
         
         def user_message(user_msg, history):
-            """Add user message to history."""
+            """Add user message to history using messages format with dicts."""
             if history is None:
                 history = []
-            # Ensure history is a list of lists (tuples are also acceptable)
             if not isinstance(history, list):
                 history = []
-            # Ensure each item in history is a list/tuple with 2 elements
+            
+            # Convert to messages format: list of dicts with 'role' and 'content'
             cleaned_history = []
             for item in history:
-                if isinstance(item, (list, tuple)) and len(item) >= 2:
-                    cleaned_history.append([str(item[0]) if item[0] is not None else "", 
-                                           str(item[1]) if item[1] is not None else ""])
+                if isinstance(item, dict) and "role" in item and "content" in item:
+                    # Already in messages format
+                    cleaned_history.append({
+                        "role": item.get("role", ""),
+                        "content": str(item.get("content", ""))
+                    })
+                elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                    # Convert from tuple format to messages format
+                    if item[0]:
+                        cleaned_history.append({
+                            "role": "user",
+                            "content": str(item[0])
+                        })
+                    if len(item) > 1 and item[1]:
+                        cleaned_history.append({
+                            "role": "assistant",
+                            "content": str(item[1])
+                        })
+            
             # Add new user message
-            cleaned_history.append([str(user_msg) if user_msg else "", None])
+            if user_msg and str(user_msg).strip():
+                cleaned_history.append({
+                    "role": "user",
+                    "content": str(user_msg)
+                })
+            
             return "", cleaned_history
         
         def bot_response(history):
-            """Generate bot response from history."""
+            """Generate bot response from history using messages format with dicts."""
             # Validate and clean history format
             if history is None or not isinstance(history, list):
                 return []
@@ -233,54 +260,87 @@ def create_ui():
             if len(history) == 0:
                 return []
             
-            # Ensure history is in correct format: list of [user_msg, bot_msg] pairs
+            # Convert to messages format: list of dicts with 'role' and 'content'
             cleaned_history = []
             for item in history:
-                if isinstance(item, (list, tuple)) and len(item) >= 2:
-                    user_part = str(item[0]) if item[0] is not None else ""
-                    bot_part = item[1]  # This might be None, we'll set it below
-                    cleaned_history.append([user_part, bot_part])
-                else:
-                    # Skip invalid entries
-                    continue
+                if isinstance(item, dict) and "role" in item and "content" in item:
+                    # Already in messages format
+                    cleaned_history.append({
+                        "role": item.get("role", ""),
+                        "content": str(item.get("content", ""))
+                    })
+                elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                    # Convert from tuple format to messages format
+                    if item[0]:
+                        cleaned_history.append({
+                            "role": "user",
+                            "content": str(item[0])
+                        })
+                    if len(item) > 1 and item[1]:
+                        cleaned_history.append({
+                            "role": "assistant",
+                            "content": str(item[1])
+                        })
             
             if len(cleaned_history) == 0:
                 return []
             
-            # Get the last message (should have None as bot response)
+            # Get the last message - should be a user message waiting for response
             last_msg = cleaned_history[-1]
-            if len(last_msg) < 2 or last_msg[1] is not None:
-                # If bot response already exists, return as is
+            
+            # If last message is already an assistant response, return as is
+            if last_msg.get("role") == "assistant" and last_msg.get("content", "").strip():
                 return cleaned_history
             
-            user_msg = last_msg[0] if last_msg[0] else ""
+            # Get user message (should be the last user message)
+            user_msg = ""
+            if last_msg.get("role") == "user":
+                user_msg = last_msg.get("content", "")
             
             if chatbot is None:
-                cleaned_history[-1][1] = "Chatbot is not initialized."
+                cleaned_history.append({
+                    "role": "assistant",
+                    "content": "Chatbot is not initialized."
+                })
                 return cleaned_history
             
             # Check if customer is authenticated
             customer_info = chatbot.get_customer_info()
             if not customer_info:
-                cleaned_history[-1][1] = "⚠️ Please authenticate first by entering your email and PIN above before asking questions."
+                cleaned_history.append({
+                    "role": "assistant",
+                    "content": "⚠️ Please authenticate first by entering your email and PIN above before asking questions."
+                })
                 return cleaned_history
             
             # Process the message
             if user_msg and user_msg.strip():
                 try:
                     response = asyncio.run(chatbot.chat(user_msg))
-                    cleaned_history[-1][1] = str(response) if response else "I'm sorry, I didn't get a response."
+                    cleaned_history.append({
+                        "role": "assistant",
+                        "content": str(response) if response else "I'm sorry, I didn't get a response."
+                    })
                 except Exception as e:
-                    cleaned_history[-1][1] = f"Error: {str(e)}"
+                    import traceback
+                    traceback.print_exc()
+                    cleaned_history.append({
+                        "role": "assistant",
+                        "content": f"Error: {str(e)}"
+                    })
             else:
-                cleaned_history[-1][1] = "Please provide a message so I can help you."
+                cleaned_history.append({
+                    "role": "assistant",
+                    "content": "Please provide a message so I can help you."
+                })
             
             return cleaned_history
         
         def clear_conversation():
+            """Clear the conversation history."""
             if chatbot:
                 chatbot.reset_conversation()
-            return []
+            return []  # Return empty list for messages format
         
         # Customer authentication handlers
         set_customer_btn.click(
